@@ -255,7 +255,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
                 <WifiOff size={32} color={Palette.overlay0} style={styles.emptyIcon} />
                 <Text style={styles.emptyTitle}>No Workstations Paired</Text>
                 <Text style={styles.emptySub}>
-                  No Linux hosts connected yet. Tap "Pair New Workstation" below to discover your desktop via local network or QR code.
+                  No Linux hosts connected yet. Tap "Pair New Workstation" below and scan the QR code from `deckcomp pair`.
                 </Text>
               </View>
             ) : (

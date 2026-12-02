@@ -163,10 +163,14 @@ function DeckCompMain() {
           setOnboardingVisible(true);
         }
 
-        // Initialize persistent silent notification listener (background only) + incoming file alerts
+        // Initialize persistent silent notification listener + incoming file alerts
         initNotificationService(
           () => apiClientRef.current,
-          undefined,
+          (_actionId, result) => {
+            if (isMountedRef.current) {
+              triggerToastHUD(result.message, !result.success);
+            }
+          },
           () => {
             if (isMountedRef.current) {
               setActiveTab('drop');

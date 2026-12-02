@@ -1,7 +1,7 @@
 import * as Clipboard from 'expo-clipboard';
 import Constants, { ExecutionEnvironment } from 'expo-constants';
 import { isRunningInExpoGo } from 'expo';
-import { Platform, Vibration } from 'react-native';
+import { AppState, Platform, Vibration } from 'react-native';
 import { ApiClient } from '../api/client';
 import { getActiveDeviceId, loadDevices } from '../storage/deviceStorage';
 
@@ -28,9 +28,38 @@ export function isNotificationsSupported(): boolean {
 }
 
 let isInitialized = false;
+let categoriesReady = false;
+let hasShownPersistent = false;
 let currentHostname = 'Linux PC';
 let feedbackResetTimer: ReturnType<typeof setTimeout> | null = null;
-let lastProcessedResponseKey = '';
+let lastHandledAction = { actionId: '', timestamp: 0 };
+
+/**
+ * Waits until Android brings the app to the active foreground and gives the window focus,
+ * which is required by Android 10+ before Clipboard.getStringAsync() can read clipboard data.
+ */
+async function waitForForegroundFocus(timeoutMs: number = 2000): Promise<void> {
+  if (AppState.currentState === 'active') {
+    await new Promise((r) => setTimeout(r, 220));
+    return;
+  }
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      sub.remove();
+      clearTimeout(timer);
+      setTimeout(resolve, 250);
+    };
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        finish();
+      }
+    });
+    const timer = setTimeout(finish, timeoutMs);
+  });
+}
 
 // Lazy-load expo-notifications only in native builds with safety guards
 function getNotificationsModule(): typeof import('expo-notifications') | null {
@@ -93,6 +122,8 @@ export async function executeClipboardAction(
 
   try {
     if (actionId === 'action_push_clip') {
+      // Android 10+ denies clipboard read without foreground focus
+      await waitForForegroundFocus();
       const text = await Clipboard.getStringAsync();
       if (!text || !text.trim()) {
         const msg = '⚠ Phone clipboard is empty';
@@ -158,7 +189,6 @@ export async function initNotificationService(
       handleNotification: async (notif) => {
         const isIncomingFile = notif?.request?.content?.data?.type === 'incoming_file';
         return {
-          shouldShowAlert: isIncomingFile,
           shouldShowBanner: isIncomingFile,
           shouldShowList: true,
           shouldPlaySound: isIncomingFile,
@@ -209,7 +239,9 @@ export async function initNotificationService(
       showBadge: true,
     });
 
-    // 3. Define Quick Action Buttons with opensAppToForeground: false
+    // 3. Define Quick Action Buttons:
+    // - Pull Clip: runs silently in background when app is alive
+    // - Push Clip: opens app briefly so Android 10+ allows clipboard read
     await Notifications.setNotificationCategoryAsync(CATEGORY_ID, [
       {
         identifier: 'action_pull_clip',
@@ -222,13 +254,16 @@ export async function initNotificationService(
         identifier: 'action_push_clip',
         buttonTitle: 'Push Clip',
         options: {
-          opensAppToForeground: false,
+          opensAppToForeground: true,
         },
       },
     ]);
+    categoriesReady = true;
 
-    // 4. Handle button taps & notification taps
-    Notifications.addNotificationResponseReceivedListener(async (response) => {
+    const handleNotificationResponse = async (
+      response: import('expo-notifications').NotificationResponse | null | undefined
+    ) => {
+      if (!response) return;
       const notifData = response.notification?.request?.content?.data;
       if (notifData && notifData.type === 'incoming_file') {
         onIncomingFileTapped?.(String(notifData.fileId || ''));
@@ -240,19 +275,38 @@ export async function initNotificationService(
         return;
       }
 
-      const key = `${response.notification?.request?.identifier || ''}_${actionId}_${response.notification?.date || ''}`;
-      if (lastProcessedResponseKey === key) {
+      // Short 800ms debounce prevents duplicate native intents without blocking repeated taps
+      const now = Date.now();
+      if (lastHandledAction.actionId === actionId && now - lastHandledAction.timestamp < 800) {
         return;
       }
-      lastProcessedResponseKey = key;
+      lastHandledAction = { actionId, timestamp: now };
 
-      const result = await executeClipboardAction(actionId, apiClientProvider(), {
+      await executeClipboardAction(actionId, apiClientProvider(), {
         onFeedback: (msg, isError) => {
           onActionTriggered?.(actionId, { success: !isError, message: msg });
         },
       });
-      onActionTriggered?.(actionId, { success: result.success, message: result.message });
+    };
+
+    // 4. Handle button taps & notification taps while running / backgrounded
+    Notifications.addNotificationResponseReceivedListener((response) => {
+      handleNotificationResponse(response).catch(() => {});
     });
+
+    // 5. Handle cold-start notification response (if app was launched by Push Clip or incoming file tap)
+    try {
+      const initialResponse = Notifications.getLastNotificationResponse?.();
+      if (initialResponse) {
+        await Notifications.clearLastNotificationResponseAsync?.().catch(() => {});
+        await handleNotificationResponse(initialResponse);
+      }
+    } catch {}
+
+    // If persistent notification was requested before categories finished registering, refresh it now
+    if (hasShownPersistent) {
+      await showPersistentNotification(currentHostname);
+    }
   } catch (err) {
     console.warn('[NotificationService] Initialization skipped:', err);
   }
@@ -295,6 +349,10 @@ export async function showPersistentNotification(hostname: string = 'Linux PC') 
   if (!Notifications) return;
 
   currentHostname = hostname;
+  hasShownPersistent = true;
+  if (!categoriesReady) {
+    return;
+  }
 
   try {
     await Notifications.scheduleNotificationAsync({

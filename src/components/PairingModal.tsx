@@ -1,15 +1,17 @@
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
+  ClipboardCheck,
   KeyRound,
-  Laptop,
-  Radio,
-  RefreshCw,
+  QrCode,
   ShieldCheck,
   X,
 } from 'lucide-react-native';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   ActivityIndicator,
+  AppState,
   Modal,
   ScrollView,
   StyleSheet,
@@ -20,8 +22,13 @@ import {
 } from 'react-native';
 import { ApiClient, formatErrorMessage } from '../api/client';
 import { Palette } from '../constants/theme';
-import { getLocalDeviceUuid, loadDevices } from '../storage/deviceStorage';
-import { DeviceConfig, DiscoveredHost } from '../types';
+import { getLocalDeviceUuid } from '../storage/deviceStorage';
+import { DeviceConfig } from '../types';
+import {
+  connectWithQrPayload,
+  ParsedPairingQr,
+  readClipboardPairingQr,
+} from '../utils/qrParser';
 
 interface PairingModalProps {
   visible: boolean;
@@ -39,8 +46,8 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   const [step, setStep] = useState<'discover' | 'code'>('discover');
   const [ip, setIp] = useState(initialIp);
   const [port, setPort] = useState('8088');
-  const [discoveredHosts, setDiscoveredHosts] = useState<DiscoveredHost[]>([]);
-  const [scanning, setScanning] = useState(false);
+  const [detectedQr, setDetectedQr] = useState<ParsedPairingQr | null>(null);
+  const [showManual, setShowManual] = useState(false);
   const [initiating, setInitiating] = useState(false);
   const [code, setCode] = useState('');
   const [verifying, setVerifying] = useState(false);
@@ -48,91 +55,76 @@ export const PairingModal: React.FC<PairingModalProps> = ({
   const [deviceUuid, setDeviceUuid] = useState('phone');
   const [hostname, setHostname] = useState<string | null>(null);
 
-  const abortControllerRef = useRef<AbortController | null>(null);
+  const checkClipboardForQr = useCallback(async () => {
+    const parsed = await readClipboardPairingQr();
+    if (parsed && parsed.isExplicitQr) {
+      setDetectedQr(parsed);
+      setIp(parsed.ip);
+      setPort(parsed.port.toString());
+    }
+  }, []);
 
   useEffect(() => {
-    if (visible) {
-      setStep('discover');
-      setCode('');
-      setErrorMsg(null);
-      getLocalDeviceUuid().then(setDeviceUuid);
-      runScan();
-    } else {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
-    }
-    return () => {
-      abortControllerRef.current?.abort();
-      abortControllerRef.current = null;
-    };
-  }, [visible]);
+    if (!visible) return;
+    setStep('discover');
+    setCode('');
+    setErrorMsg(null);
+    setDetectedQr(null);
+    getLocalDeviceUuid().then(setDeviceUuid);
+    checkClipboardForQr();
 
-  const runScan = async () => {
-    if (abortControllerRef.current) {
-      abortControllerRef.current.abort();
-    }
-    const controller = new AbortController();
-    abortControllerRef.current = controller;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') {
+        checkClipboardForQr();
+      }
+    });
+    return () => sub.remove();
+  }, [visible, checkClipboardForQr]);
 
-    setScanning(true);
+  const connectQrPayload = async (payload: ParsedPairingQr) => {
+    setIp(payload.ip);
+    setPort(payload.port.toString());
+    setInitiating(true);
     setErrorMsg(null);
     try {
-      const activePort = parseInt(port, 10) || 8088;
-
-      const handleFoundHost = (host: DiscoveredHost) => {
-        setDiscoveredHosts((prev) => {
-          if (prev.some((h) => h.ip === host.ip)) return prev;
-          return [...prev, host];
-        });
-        setIp((prevIp) => (prevIp ? prevIp : host.ip));
-      };
-
-      // 1. Immediate scan of current input IP + any saved devices from history
-      const savedDevices = await loadDevices().catch(() => []);
-      const knownIps = new Set<string>();
-      if (ip && ip.trim()) knownIps.add(ip.trim());
-      for (const dev of savedDevices) {
-        if (dev.hostIp && dev.hostIp.trim()) knownIps.add(dev.hostIp.trim());
+      const outcome = await connectWithQrPayload(payload, deviceUuid, 'Linux Host');
+      setHostname(outcome.hostname);
+      if (outcome.status === 'paired') {
+        onPairSuccess(outcome.device);
+        onClose();
+      } else {
+        setStep('code');
       }
-
-      for (const knownIp of knownIps) {
-        ApiClient.scanHost(knownIp, activePort, 750, controller.signal).then((direct) => {
-          if (direct) handleFoundHost(direct);
-        });
-      }
-
-      // 2. Discover local subnet with streaming callback
-      let subnetBase: string | undefined = undefined;
-      if (ip && ip.includes('.')) {
-        subnetBase = ip.trim().split('.').slice(0, 3).join('.');
-      } else if (savedDevices.length > 0 && savedDevices[0].hostIp?.includes('.')) {
-        subnetBase = savedDevices[0].hostIp.trim().split('.').slice(0, 3).join('.');
-      }
-
-      await ApiClient.discoverSubnet({
-        baseSubnetPrefix: subnetBase,
-        port: activePort,
-        signal: controller.signal,
-        onHostFound: handleFoundHost,
-      });
-    } catch {
-      // Fallback to manual IP
+    } catch (err: unknown) {
+      setErrorMsg(
+        formatErrorMessage(
+          err,
+          'Could not reach host. Verify deckcomp.service is running (run "deckcomp status").'
+        )
+      );
     } finally {
-      if (abortControllerRef.current === controller) {
-        setScanning(false);
-      }
+      setInitiating(false);
     }
   };
 
-  const handleInitiatePairing = async (targetIp?: string) => {
-    // Abort active background scanner immediately
-    abortControllerRef.current?.abort();
-    setScanning(false);
+  const handlePasteQr = async () => {
+    setErrorMsg(null);
+    const parsed = await readClipboardPairingQr();
+    if (!parsed) {
+      setErrorMsg(
+        'No DeckComp QR link found in clipboard. Scan the QR from "deckcomp pair" with your Phone Camera and tap Copy.'
+      );
+      return;
+    }
+    setDetectedQr(parsed);
+    await connectQrPayload(parsed);
+  };
 
+  const handleInitiatePairing = async (targetIp?: string) => {
     const activeIp = (targetIp || ip).trim();
     const activePort = parseInt(port, 10) || 8088;
     if (!activeIp) {
-      setErrorMsg('Please specify a valid IP address or select a discovered host.');
+      setErrorMsg('Please paste a scanned QR link or enter the host IP address.');
       return;
     }
 
@@ -202,12 +194,12 @@ export const PairingModal: React.FC<PairingModalProps> = ({
           <View style={styles.headerRow}>
             <View style={styles.titleRow}>
               {step === 'discover' ? (
-                <Radio size={20} color={Palette.mauve} />
+                <QrCode size={20} color={Palette.mauve} />
               ) : (
                 <KeyRound size={20} color={Palette.mauve} />
               )}
               <Text style={styles.title}>
-                {step === 'discover' ? 'Connect Workstation' : 'Enter Pairing Code'}
+                {step === 'discover' ? 'Pair via QR Code' : 'Enter Pairing Code'}
               </Text>
             </View>
             <TouchableOpacity onPress={onClose} activeOpacity={0.7}>
@@ -223,107 +215,131 @@ export const PairingModal: React.FC<PairingModalProps> = ({
 
           {step === 'discover' ? (
             <ScrollView showsVerticalScrollIndicator={false}>
-              <Text style={styles.instruction}>
-                Select an automatically discovered Linux host on your Wi-Fi, or enter its IP address:
-              </Text>
-
-              {/* Discovered Hosts List */}
-              <View style={styles.sectionHeaderRow}>
-                <Text style={styles.sectionLabel}>DISCOVERED ON LOCAL NETWORK</Text>
+              {/* Auto-Detected Clipboard QR Banner */}
+              {detectedQr && (
                 <TouchableOpacity
-                  style={styles.scanBtn}
-                  onPress={runScan}
-                  disabled={scanning}
+                  style={styles.detectedQrCard}
+                  onPress={() => connectQrPayload(detectedQr)}
+                  disabled={initiating}
+                  activeOpacity={0.8}
                 >
-                  {scanning ? (
-                    <ActivityIndicator size="small" color={Palette.mauve} />
+                  <View style={styles.detectedQrLeft}>
+                    <View style={styles.detectedQrIcon}>
+                      <QrCode size={20} color={Palette.green} />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.detectedQrTitle}>
+                        QR Ready: {detectedQr.hostname || detectedQr.ip}
+                      </Text>
+                      <Text style={styles.detectedQrSub}>
+                        {detectedQr.ip}:{detectedQr.port}
+                        {detectedQr.pin ? ' • 1-Tap Verified' : ''}
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.connectBadge}>
+                    {initiating ? (
+                      <ActivityIndicator size="small" color={Palette.crust} />
+                    ) : (
+                      <Text style={styles.connectBadgeText}>Connect</Text>
+                    )}
+                  </View>
+                </TouchableOpacity>
+              )}
+
+              {/* QR Guide Card */}
+              <View style={styles.qrGuideCard}>
+                <View style={styles.qrGuideHeader}>
+                  <QrCode size={18} color={Palette.mauve} />
+                  <Text style={styles.qrGuideTitle}>Scan with Phone Camera / Google Lens</Text>
+                </View>
+
+                <Text style={styles.qrStepText}>
+                  1. Run <Text style={styles.codeInline}>deckcomp pair</Text> in your Linux terminal.
+                </Text>
+                <Text style={styles.qrStepText}>
+                  2. Scan the terminal QR with your Camera app and tap <Text style={styles.boldInline}>Copy</Text> (or open link & tap Copy).
+                </Text>
+                <Text style={styles.qrStepText}>
+                  3. Tap below to pair instantly — zero typing needed!
+                </Text>
+
+                <TouchableOpacity
+                  style={styles.primaryBtn}
+                  onPress={handlePasteQr}
+                  disabled={initiating}
+                  activeOpacity={0.75}
+                >
+                  {initiating ? (
+                    <ActivityIndicator size="small" color={Palette.crust} />
                   ) : (
-                    <RefreshCw size={12} color={Palette.subtext0} />
+                    <View style={styles.btnContent}>
+                      <ClipboardCheck size={16} color={Palette.crust} />
+                      <Text style={styles.primaryBtnText}>Paste Scanned QR & Connect</Text>
+                    </View>
                   )}
-                  <Text style={styles.scanBtnText}>{scanning ? 'Scanning...' : 'Rescan'}</Text>
                 </TouchableOpacity>
               </View>
 
-              {discoveredHosts.length === 0 && !scanning ? (
-                <View style={styles.emptyCard}>
-                  <Text style={styles.emptyText}>
-                    No daemons discovered on Wi-Fi broadcast yet. You can pair directly via IP below:
-                  </Text>
-                </View>
-              ) : (
-                discoveredHosts.map((host) => {
-                  const isSelected = host.ip === ip;
-                  return (
-                    <TouchableOpacity
-                      key={host.ip}
-                      style={[styles.hostCard, isSelected ? styles.selectedHostCard : null]}
-                      onPress={() => {
-                        setIp(host.ip);
-                        setPort(host.port.toString());
-                        handleInitiatePairing(host.ip);
-                      }}
-                      activeOpacity={0.7}
-                    >
-                      <View style={styles.hostLeft}>
-                        <View style={styles.hostIconCircle}>
-                          <Laptop size={18} color={Palette.mauve} />
-                        </View>
-                        <View>
-                          <Text style={styles.hostTitle}>{host.hostname}</Text>
-                          <Text style={styles.hostSub}>{host.ip}:{host.port}</Text>
-                        </View>
-                      </View>
-                      <View style={styles.pairBadge}>
-                        <Text style={styles.pairBadgeText}>Pair</Text>
-                      </View>
-                    </TouchableOpacity>
-                  );
-                })
-              )}
-
-              {/* Manual Connection Input */}
-              <Text style={[styles.sectionLabel, { marginTop: 14 }]}>MANUAL HOST CONFIGURATION</Text>
-              <Text style={styles.inputLabel}>Host IP Address</Text>
-              <TextInput
-                style={styles.textInput}
-                value={ip}
-                onChangeText={(val) => {
-                  setIp(val);
-                  setErrorMsg(null);
-                }}
-                placeholder="e.g. 192.168.1.50"
-                placeholderTextColor={Palette.overlay0}
-                autoCapitalize="none"
-              />
-
-              <Text style={styles.inputLabel}>Port</Text>
-              <TextInput
-                style={styles.textInput}
-                value={port}
-                onChangeText={(val) => {
-                  setPort(val);
-                  setErrorMsg(null);
-                }}
-                placeholder="8088"
-                placeholderTextColor={Palette.overlay0}
-                keyboardType="numeric"
-              />
-
+              {/* Collapsible Manual IP Fallback */}
               <TouchableOpacity
-                style={styles.primaryBtn}
-                onPress={() => handleInitiatePairing()}
-                disabled={initiating}
+                style={styles.manualToggleRow}
+                onPress={() => setShowManual((v) => !v)}
                 activeOpacity={0.7}
               >
-                {initiating ? (
-                  <ActivityIndicator size="small" color={Palette.crust} />
+                <Text style={styles.sectionLabel}>MANUAL IP CONFIGURATION</Text>
+                {showManual ? (
+                  <ChevronUp size={15} color={Palette.overlay0} />
                 ) : (
-                  <View style={styles.btnContent}>
-                    <ShieldCheck size={16} color={Palette.crust} />
-                    <Text style={styles.primaryBtnText}>Pair with Host</Text>
-                  </View>
+                  <ChevronDown size={15} color={Palette.overlay0} />
                 )}
               </TouchableOpacity>
+
+              {showManual && (
+                <View style={styles.manualContainer}>
+                  <Text style={styles.inputLabel}>Host IP Address</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={ip}
+                    onChangeText={(val) => {
+                      setIp(val);
+                      setErrorMsg(null);
+                    }}
+                    placeholder="e.g. 192.168.31.30"
+                    placeholderTextColor={Palette.overlay0}
+                    autoCapitalize="none"
+                  />
+
+                  <Text style={styles.inputLabel}>Port</Text>
+                  <TextInput
+                    style={styles.textInput}
+                    value={port}
+                    onChangeText={(val) => {
+                      setPort(val);
+                      setErrorMsg(null);
+                    }}
+                    placeholder="8088"
+                    placeholderTextColor={Palette.overlay0}
+                    keyboardType="numeric"
+                  />
+
+                  <TouchableOpacity
+                    style={styles.secondaryBtn}
+                    onPress={() => handleInitiatePairing()}
+                    disabled={initiating}
+                    activeOpacity={0.7}
+                  >
+                    {initiating ? (
+                      <ActivityIndicator size="small" color={Palette.mauve} />
+                    ) : (
+                      <View style={styles.btnContent}>
+                        <ShieldCheck size={15} color={Palette.mauve} />
+                        <Text style={styles.secondaryBtnText}>Pair Manually via IP</Text>
+                      </View>
+                    )}
+                  </TouchableOpacity>
+                </View>
+              )}
             </ScrollView>
           ) : (
             <View>
@@ -415,94 +431,117 @@ const styles = StyleSheet.create({
     fontWeight: '700',
     color: Palette.mauve,
   },
-  instruction: {
-    fontSize: 12,
-    color: Palette.subtext0,
-    marginBottom: 14,
-    lineHeight: 18,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    marginBottom: 8,
-  },
   sectionLabel: {
     fontSize: 10,
     fontWeight: '700',
     color: Palette.overlay0,
     letterSpacing: 0.8,
   },
-  scanBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  scanBtnText: {
-    fontSize: 11,
-    color: Palette.subtext0,
-    fontWeight: '600',
-  },
-  emptyCard: {
-    backgroundColor: Palette.mantle,
-    padding: 12,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: Palette.surface1,
-    marginBottom: 10,
-  },
-  emptyText: {
-    fontSize: 11,
-    color: Palette.overlay0,
-    fontStyle: 'italic',
-  },
-  hostCard: {
+  detectedQrCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    backgroundColor: Palette.mantle,
+    backgroundColor: 'rgba(166, 227, 161, 0.1)',
     padding: 12,
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: Palette.surface1,
-    marginBottom: 8,
+    borderColor: 'rgba(166, 227, 161, 0.45)',
+    marginBottom: 12,
   },
-  selectedHostCard: {
-    borderColor: Palette.mauve,
-    backgroundColor: Palette.surface1,
-  },
-  hostLeft: {
+  detectedQrLeft: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
+    flex: 1,
+    marginRight: 8,
   },
-  hostIconCircle: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
-    backgroundColor: Palette.surface1,
+  detectedQrIcon: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: 'rgba(166, 227, 161, 0.16)',
     alignItems: 'center',
     justifyContent: 'center',
   },
-  hostTitle: {
-    fontSize: 14,
+  detectedQrTitle: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: Palette.green,
+  },
+  detectedQrSub: {
+    fontSize: 11,
+    color: Palette.subtext0,
+    fontFamily: 'monospace',
+    marginTop: 2,
+  },
+  connectBadge: {
+    backgroundColor: Palette.green,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+    borderRadius: 8,
+  },
+  connectBadgeText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: Palette.crust,
+  },
+  qrGuideCard: {
+    backgroundColor: Palette.mantle,
+    padding: 14,
+    borderRadius: 10,
+    borderWidth: 1,
+    borderColor: Palette.surface1,
+    marginBottom: 12,
+  },
+  qrGuideHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    marginBottom: 10,
+  },
+  qrGuideTitle: {
+    fontSize: 13,
     fontWeight: '700',
     color: Palette.text,
   },
-  hostSub: {
-    fontSize: 11,
-    color: Palette.overlay0,
+  qrStepText: {
+    fontSize: 12,
+    color: Palette.subtext0,
+    lineHeight: 18,
+    marginBottom: 5,
   },
-  pairBadge: {
-    backgroundColor: Palette.mauve,
-    paddingHorizontal: 12,
-    paddingVertical: 6,
-    borderRadius: 6,
-  },
-  pairBadgeText: {
-    fontSize: 11,
+  codeInline: {
+    fontFamily: 'monospace',
+    color: Palette.mauve,
     fontWeight: '700',
-    color: Palette.crust,
+  },
+  boldInline: {
+    fontWeight: '700',
+    color: Palette.text,
+  },
+  manualToggleRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingVertical: 8,
+  },
+  manualContainer: {
+    marginTop: 2,
+    marginBottom: 6,
+  },
+  secondaryBtn: {
+    backgroundColor: Palette.surface1,
+    borderRadius: 8,
+    paddingVertical: 11,
+    alignItems: 'center',
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: Palette.surface2,
+  },
+  secondaryBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: Palette.mauve,
   },
   inputLabel: {
     fontSize: 11,

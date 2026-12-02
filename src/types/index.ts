@@ -128,18 +128,3 @@ export interface SharedFileItem {
   size_bytes: number;
   staged_at: number;
 }
-
-export interface DiscoveredHost {
-  ip: string;
-  port: number;
-  hostname: string;
-  version: string;
-}
-
-export interface DiscoverSubnetOptions {
-  baseSubnetPrefix?: string;
-  port?: number;
-  timeoutMs?: number;
-  signal?: AbortSignal;
-  onHostFound?: (host: DiscoveredHost) => void;
-}
