@@ -1,3 +1,4 @@
+import html
 import secrets
 import socket
 from datetime import datetime, timezone
@@ -6,7 +7,7 @@ from typing import Any, Dict, List, Optional
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field, field_validator
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -352,6 +353,123 @@ async def verify_pairing(payload: PairVerifyModel):
         code=payload.code,
         device_name=payload.device_name,
     )
+
+
+@app.post(f"{API_PREFIX}/pair/qr-session", status_code=status.HTTP_201_CREATED)
+async def create_qr_pairing_session(_client: Dict[str, Any] = Depends(get_authenticated_client)):
+    """Creates a short-lived one-time 6-digit PIN for terminal QR pairing (`deckcomp pair`)."""
+    session = pairing_service.create_qr_session()
+    return {
+        **session,
+        "hostname": socket.gethostname(),
+        "version": VERSION,
+    }
+
+
+@app.get("/pair", response_class=HTMLResponse)
+async def pair_web_portal(
+    request: Request,
+    pin: Optional[str] = Query(default=None, max_length=10),
+    host: Optional[str] = Query(default=None, max_length=128),
+):
+    """
+    Friendly mobile web bridge displayed if the user taps the QR URL directly in their
+    phone camera instead of choosing 'Copy'. Lets them copy the pairing link in one tap.
+    """
+    safe_host = html.escape((host or socket.gethostname()).strip())
+    req_host = html.escape((request.url.hostname or "127.0.0.1").strip())
+    req_port = request.url.port or 8088
+    safe_pin = html.escape((pin or "").strip())
+    pin_block = (
+        f'<div class="pin-box"><div class="label">ONE-TIME PAIRING PIN</div>'
+        f'<div class="pin">{safe_pin}</div></div>'
+        if safe_pin
+        else ""
+    )
+
+    page = f"""<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DeckComp Pairing</title>
+  <style>
+    body {{
+      margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: #1e1e2e; color: #cdd6f4; min-height: 100vh;
+      display: flex; align-items: center; justify-content: center; padding: 20px; box-sizing: border-box;
+    }}
+    .card {{
+      width: 100%; max-width: 400px; background: #313244; border-radius: 18px; padding: 24px;
+      border: 1px solid #45475a; box-shadow: 0 12px 36px rgba(0,0,0,0.35); text-align: center;
+    }}
+    .badge {{
+      display: inline-block; background: rgba(203,166,247,0.16); color: #cba6f7;
+      padding: 5px 12px; border-radius: 999px; font-size: 12px; font-weight: 700; margin-bottom: 12px;
+    }}
+    h1 {{ margin: 0 0 8px; font-size: 22px; color: #cdd6f4; }}
+    p {{ margin: 0 0 18px; font-size: 14px; color: #a6adc8; line-height: 1.5; }}
+    .meta {{
+      background: #181825; border-radius: 12px; padding: 12px; margin-bottom: 14px;
+      font-family: ui-monospace, monospace; font-size: 14px; color: #89b4fa;
+    }}
+    .pin-box {{
+      background: #181825; border-radius: 12px; padding: 12px; margin-bottom: 18px;
+      border: 1px solid rgba(166,227,161,0.35);
+    }}
+    .label {{ font-size: 10px; font-weight: 700; color: #a6adc8; letter-spacing: 0.8px; margin-bottom: 4px; }}
+    .pin {{ font-family: ui-monospace, monospace; font-size: 28px; font-weight: 800; color: #a6e3a1; letter-spacing: 6px; }}
+    button {{
+      width: 100%; background: #cba6f7; color: #11111b; border: 0; border-radius: 12px;
+      padding: 15px 18px; font-size: 16px; font-weight: 700; cursor: pointer;
+    }}
+    .status {{ margin-top: 12px; font-size: 13px; font-weight: 600; color: #a6e3a1; min-height: 20px; }}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <div class="badge">DeckComp QR Pairing</div>
+    <h1>{safe_host}</h1>
+    <p>Copy this pairing link, then open <strong>DeckComp</strong> on your phone to connect automatically.</p>
+    <div class="meta">{req_host}:{req_port}</div>
+    {pin_block}
+    <button id="copyBtn" type="button">Copy Pairing Link</button>
+    <div class="status" id="status"></div>
+  </div>
+  <script>
+    (function () {{
+      var btn = document.getElementById('copyBtn');
+      var status = document.getElementById('status');
+      btn.addEventListener('click', function () {{
+        var url = window.location.href;
+        function done() {{
+          status.textContent = 'Copied! Now switch back to DeckComp.';
+          btn.textContent = 'Copied! Switch to DeckComp';
+        }}
+        if (navigator.clipboard && window.isSecureContext) {{
+          navigator.clipboard.writeText(url).then(done).catch(fallback);
+        }} else {{
+          fallback();
+        }}
+        function fallback() {{
+          var ta = document.createElement('textarea');
+          ta.value = url;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.focus();
+          ta.select();
+          try {{ document.execCommand('copy'); done(); }} catch (e) {{
+            status.textContent = 'Copy the address bar URL manually.';
+          }}
+          document.body.removeChild(ta);
+        }}
+      }});
+    }})();
+  </script>
+</body>
+</html>"""
+    return HTMLResponse(content=page)
 
 
 # ---------------- PROTECTED ROUTES (AUTHENTICATION REQUIRED) ---------------- #

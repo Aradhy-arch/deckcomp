@@ -11,8 +11,13 @@ import subprocess
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+if str(APP_ROOT) not in sys.path:
+    sys.path.insert(0, str(APP_ROOT))
 
 DEFAULT_PORT = int(os.environ.get("DECK_PORT", "8088"))
 LEGACY_CONFIG_DIR = Path.home() / ".config" / "deckcompanion"
@@ -260,17 +265,45 @@ def cmd_outbox(args):
 
 
 def cmd_pair(args):
-    """Displays pairing instructions and host endpoints."""
-    print("\033[1;35m==> DeckComp Mobile Pairing Guide\033[0m\n")
+    """Generates a one-time QR pairing code and displays pairing guide."""
+    print("\033[1;35m==> DeckComp Mobile QR Pairing\033[0m\n")
     ips = get_local_ips()
-    print("  1. Ensure your Android phone is connected to the same Wi-Fi / local network.")
-    print("  2. Open the \033[1;35mDeckComp\033[0m app on Android and tap \033[1m'Pair New PC'\033[0m.")
-    print("  3. If your PC is discovered automatically, tap it; otherwise enter:")
+    primary_ip = ips[0]
+    hostname = socket.gethostname()[:32]
+
+    pin = None
+    try:
+        session = send_api_request("/pair/qr-session", method="POST")
+        pin = session.get("pin")
+        expires_in = int(session.get("expires_in", 300))
+        hostname = str(session.get("hostname") or hostname)[:32]
+    except Exception as e:
+        print(f"\033[1;33m[!] Daemon unreachable ({e}); generating IP-only QR.\033[0m")
+        print("    Start the daemon first with: \033[1mdeckcomp start\033[0m\n")
+
+    query = {"host": hostname}
+    if pin:
+        query["pin"] = pin
+    pair_url = f"http://{primary_ip}:{DEFAULT_PORT}/pair?{urllib.parse.urlencode(query)}"
+
+    try:
+        from services.qr import render_qr_terminal
+
+        print(render_qr_terminal(pair_url, border=2))
+        print()
+    except Exception as qr_err:
+        print(f"  [!] Could not render terminal QR: {qr_err}\n")
+
+    print("  1. Ensure your Android phone is on the same Wi-Fi network.")
+    print("  2. Scan the QR code above with your \033[1mPhone Camera / Google Lens\033[0m.")
+    print("  3. Tap \033[1mCopy\033[0m (or open the link & tap Copy), then switch to \033[1;35mDeckComp\033[0m.")
+    print("  4. DeckComp will auto-detect it — or tap \033[1m'Paste Scanned QR & Connect'\033[0m!\n")
+    print(f"  Link:     \033[1;36m{pair_url}\033[0m")
     for ip in ips:
-        print(f"       \033[1;36mIP:   {ip}\033[0m")
-    print(f"       \033[1;36mPort: {DEFAULT_PORT}\033[0m")
-    print("  4. Click 'Pair' in the app. A 6-digit PIN notification will appear on this desktop.")
-    print("  5. Enter the PIN on your phone to complete pairing!\n")
+        print(f"  Endpoint: \033[1;36m{ip}:{DEFAULT_PORT}\033[0m")
+    if pin:
+        print(f"  QR PIN:   \033[1;32m{pin}\033[0m (one-time, valid {expires_in // 60} mins)")
+    print()
 
 
 def cmd_token(args):

@@ -11,6 +11,8 @@ from starlette.testclient import TestClient
 
 from config import get_or_create_auth_token
 from main import app
+from services.pairing import pairing_service
+from services.qr import generate_qr_matrix, render_qr_svg, render_qr_terminal
 
 
 class DeckCompTestSuite(unittest.TestCase):
@@ -129,6 +131,53 @@ class DeckCompTestSuite(unittest.TestCase):
         finally:
             if test_file.exists():
                 test_file.unlink()
+
+    def test_07_qr_pairing_and_web_portal(self):
+        """Test QR matrix generation, host-only QR session minting, one-time PIN verify, and /pair HTML page."""
+        url = "http://192.168.31.30:8088/pair?pin=123456&host=aradhy-arch"
+        mat = generate_qr_matrix(url, border=2)
+        self.assertGreaterEqual(len(mat), 25)
+        self.assertEqual(len(mat), len(mat[0]))
+        self.assertIn("█", render_qr_terminal(url))
+        self.assertIn("<svg", render_qr_svg(url))
+
+        # Unauthenticated QR session minting must be rejected
+        unauth = self.client.post("/api/v1/pair/qr-session")
+        self.assertEqual(unauth.status_code, 401)
+
+        # Authenticated host mints QR session
+        sess_resp = self.client.post("/api/v1/pair/qr-session", headers=self.auth_headers)
+        self.assertEqual(sess_resp.status_code, 201)
+        pin = sess_resp.json().get("pin")
+        self.assertEqual(len(pin), 6)
+
+        # Web bridge renders escaped HTML cleanly
+        web_resp = self.client.get(f"/pair?pin={pin}&host=<script>alert(1)</script>")
+        self.assertEqual(web_resp.status_code, 200)
+        self.assertNotIn("<script>alert(1)</script>", web_resp.text)
+        self.assertIn(pin, web_resp.text)
+
+        # Verify one-time QR PIN issues bearer token and consumes session
+        dev_id = f"test_qr_phone_{os.getpid()}"
+        with patch("subprocess.Popen"):
+            verify_resp = self.client.post(
+                "/api/v1/pair/verify",
+                json={"device_id": dev_id, "code": pin, "device_name": "QR Phone"},
+            )
+            self.assertEqual(verify_resp.status_code, 200)
+            vdata = verify_resp.json()
+            self.assertEqual(vdata.get("status"), "paired")
+            self.assertTrue(len(vdata.get("token", "")) >= 32)
+
+            # Reuse of one-time QR PIN must fail
+            reuse_resp = self.client.post(
+                "/api/v1/pair/verify",
+                json={"device_id": dev_id, "code": pin, "device_name": "QR Phone"},
+            )
+            self.assertEqual(reuse_resp.status_code, 400)
+
+            # Cleanup paired test device
+            pairing_service.unpair_device(dev_id)
 
 
 if __name__ == "__main__":

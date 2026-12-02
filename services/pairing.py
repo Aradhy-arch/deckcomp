@@ -17,6 +17,7 @@ logger = logging.getLogger("deckcomp.pairing")
 
 PAIRED_DEVICES_FILE = CONFIG_DIR / "paired_devices.json"
 PAIRING_CODE_TTL_SEC = 120.0  # 2 minutes expiry
+PAIRING_QR_TTL_SEC = 300.0    # 5 minutes expiry for QR pairing session
 MAX_VERIFY_ATTEMPTS = 5
 
 
@@ -28,6 +29,8 @@ class PairingService:
         except OSError:
             pass
         self._pending: Dict[str, Dict[str, Any]] = {}  # device_id -> {code, device_name, expires_at}
+        self._qr_sessions: Dict[str, float] = {}       # pin -> expires_at (one-time use)
+        self._qr_verify_attempts: Dict[str, int] = {}  # device_id -> failed attempts without pending
         self._verify_attempts: Dict[str, int] = {}     # device_id -> count of failed attempts
         self._initiate_history: Dict[str, List[float]] = {}  # device_id -> timestamps of requests
 
@@ -64,6 +67,35 @@ class PairingService:
         for dev_id in expired:
             del self._pending[dev_id]
             self._verify_attempts.pop(dev_id, None)
+        expired_qr = [pin for pin, exp in self._qr_sessions.items() if exp < now]
+        for pin in expired_qr:
+            del self._qr_sessions[pin]
+        if not self._qr_sessions:
+            self._qr_verify_attempts.clear()
+
+    def create_qr_session(self) -> Dict[str, Any]:
+        """
+        Generates a one-time 6-digit pairing PIN valid for PAIRING_QR_TTL_SEC (5 minutes)
+        for QR-based pairing initiated from the host CLI (`deckcomp pair`).
+        """
+        self._cleanup_expired()
+        now = time.time()
+        # Keep only the latest few active QR pins and generate a fresh unique PIN
+        if len(self._qr_sessions) >= 5:
+            oldest = sorted(self._qr_sessions.items(), key=lambda item: item[1])[0][0]
+            self._qr_sessions.pop(oldest, None)
+
+        pin = f"{secrets.randbelow(1000000):06d}"
+        while pin in self._qr_sessions:
+            pin = f"{secrets.randbelow(1000000):06d}"
+
+        self._qr_sessions[pin] = now + PAIRING_QR_TTL_SEC
+        self._qr_verify_attempts.clear()
+        logger.info("Created one-time QR pairing session (valid 5 mins).")
+        return {
+            "pin": pin,
+            "expires_in": int(PAIRING_QR_TTL_SEC),
+        }
 
     def _dispatch_desktop_notification(self, title: str, message: str, urgency: str = "normal") -> None:
         notify_bin = shutil.which("notify-send")
@@ -141,46 +173,12 @@ class PairingService:
             "expires_in": int(PAIRING_CODE_TTL_SEC),
         }
 
-    def verify_pairing(self, device_id: str, code: str, device_name: Optional[str] = None) -> Dict[str, Any]:
-        """
-        Verifies the 6-digit code submitted by the phone with timing-safe comparison.
-        Caps attempts to MAX_VERIFY_ATTEMPTS (5) before invalidating the pairing request.
-        Generates and returns a high-entropy 32-byte bearer token for subsequent authenticated API requests.
-        """
-        self._cleanup_expired()
-
-        pending = self._pending.get(device_id)
-        if not pending:
-            raise ValueError("No active pairing request found for this device or code expired. Please request a new code.")
-
-        attempts = self._verify_attempts.get(device_id, 0)
-        if attempts >= MAX_VERIFY_ATTEMPTS:
-            del self._pending[device_id]
-            self._verify_attempts.pop(device_id, None)
-            raise ValueError("Maximum pairing attempts exceeded. Code has been revoked for security.")
-
-        # Timing-safe constant-time string comparison
-        submitted_code = code.strip()
-        if not secrets.compare_digest(pending["code"], submitted_code):
-            attempts += 1
-            self._verify_attempts[device_id] = attempts
-            if attempts >= MAX_VERIFY_ATTEMPTS:
-                del self._pending[device_id]
-                self._verify_attempts.pop(device_id, None)
-                raise ValueError("Incorrect code. Maximum attempts exceeded; pairing code revoked.")
-            remaining = MAX_VERIFY_ATTEMPTS - attempts
-            raise ValueError(f"Incorrect pairing code. {remaining} attempt(s) remaining.")
-
-        # Pairing successful: clean up pending state
-        del self._pending[device_id]
-        self._verify_attempts.pop(device_id, None)
-
-        # Issue cryptographically random 32-byte (64 hex chars) bearer token
+    def _issue_paired_credentials(self, device_id: str, final_name: str) -> Dict[str, Any]:
+        """Generates, persists, and returns a bearer token for a newly verified device."""
         raw_token = secrets.token_hex(32)
         token_hash = hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
         paired = self._load_paired()
-        final_name = device_name or pending["device_name"]
         paired[device_id] = {
             "device_name": final_name,
             "token_hash": token_hash,
@@ -191,7 +189,7 @@ class PairingService:
         self._dispatch_desktop_notification(
             "DeckComp Device Paired",
             f"Device '{final_name}' successfully paired and authenticated!",
-            urgency="normal"
+            urgency="normal",
         )
         logger.info(f"Device '{final_name}' ({device_id}) successfully verified and saved with bearer credential.")
 
@@ -202,6 +200,68 @@ class PairingService:
             "token": raw_token,
             "timestamp": time.time(),
         }
+
+    def verify_pairing(self, device_id: str, code: str, device_name: Optional[str] = None) -> Dict[str, Any]:
+        """
+        Verifies the 6-digit code submitted by the phone with timing-safe comparison.
+        Supports both per-device initiated codes and host-generated one-time QR session codes.
+        """
+        self._cleanup_expired()
+
+        submitted_code = code.strip()
+        pending = self._pending.get(device_id)
+
+        # Check host-generated one-time QR session codes first (constant-time scan over <=5 active sessions)
+        matched_qr_pin: Optional[str] = None
+        if self._qr_sessions:
+            qr_attempts = self._qr_verify_attempts.get(device_id, 0)
+            if qr_attempts < MAX_VERIFY_ATTEMPTS:
+                for active_pin in list(self._qr_sessions.keys()):
+                    if secrets.compare_digest(active_pin, submitted_code):
+                        matched_qr_pin = active_pin
+                        break
+
+        if matched_qr_pin is not None:
+            self._qr_sessions.pop(matched_qr_pin, None)
+            self._qr_verify_attempts.pop(device_id, None)
+            self._pending.pop(device_id, None)
+            self._verify_attempts.pop(device_id, None)
+            final_name = (device_name or "DeckComp Phone").strip()
+            return self._issue_paired_credentials(device_id, final_name)
+
+        if not pending:
+            if self._qr_sessions:
+                attempts = self._qr_verify_attempts.get(device_id, 0) + 1
+                self._qr_verify_attempts[device_id] = attempts
+                if attempts >= MAX_VERIFY_ATTEMPTS:
+                    self._qr_sessions.clear()
+                    self._qr_verify_attempts.clear()
+                    raise ValueError("Incorrect code. Maximum QR attempts exceeded; QR pairing session revoked.")
+                remaining = MAX_VERIFY_ATTEMPTS - attempts
+                raise ValueError(f"Incorrect or expired QR pairing code. {remaining} attempt(s) remaining.")
+            raise ValueError("No active pairing request found for this device or code expired. Please run 'deckcomp pair' or request a new code.")
+
+        attempts = self._verify_attempts.get(device_id, 0)
+        if attempts >= MAX_VERIFY_ATTEMPTS:
+            del self._pending[device_id]
+            self._verify_attempts.pop(device_id, None)
+            raise ValueError("Maximum pairing attempts exceeded. Code has been revoked for security.")
+
+        if not secrets.compare_digest(pending["code"], submitted_code):
+            attempts += 1
+            self._verify_attempts[device_id] = attempts
+            if attempts >= MAX_VERIFY_ATTEMPTS:
+                del self._pending[device_id]
+                self._verify_attempts.pop(device_id, None)
+                raise ValueError("Incorrect code. Maximum attempts exceeded; pairing code revoked.")
+            remaining = MAX_VERIFY_ATTEMPTS - attempts
+            raise ValueError(f"Incorrect pairing code. {remaining} attempt(s) remaining.")
+
+        # Pairing successful: clean up pending state and issue token
+        del self._pending[device_id]
+        self._verify_attempts.pop(device_id, None)
+        final_name = device_name or pending["device_name"]
+        return self._issue_paired_credentials(device_id, final_name)
 
     def verify_token(self, token: str) -> Optional[Dict[str, Any]]:
         """
